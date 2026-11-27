@@ -1,4 +1,5 @@
-python-telegram-bot[webhooks,job-queue]
+python-telegram-bot[webhooks,job-queue]>=21.4
 httpx
 Pillow
 ImageHash
+websockets
