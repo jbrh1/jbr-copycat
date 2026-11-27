@@ -98,12 +98,14 @@ async def get_creator_wallet(ca: str) -> str:
         )
         res.raise_for_status()
         data = res.json()
-        return data[0].get('onChainMetadata', {}).get('metadata', {}).get('updateAuthority', 'Unknown')
+        if isinstance(data, list) and data:
+            return data[0].get('onChainMetadata', {}).get('metadata', {}).get('updateAuthority', 'Unknown')
     except Exception:
-        return "Unknown"
+        pass
+    return "Unknown"
 
 async def get_token_info(ca: str) -> Optional[dict]:
-    # Try 1: DexScreener tokens
+    # Try 1: DexScreener tokens endpoint
     try:
         r = await _http.get(f"https://api.dexscreener.com/latest/dex/tokens/{ca}", timeout=15)
         pairs = r.json().get('pairs') or []
@@ -115,19 +117,25 @@ async def get_token_info(ca: str) -> Optional[dict]:
     except Exception as e:
         log.warning(f"Dex tokens error: {e}")
 
-    # Try 2: DexScreener search
+    # Try 2: DexScreener search endpoint (Better for new pump.fun tokens)
     try:
         r = await _http.get(f"https://api.dexscreener.com/latest/dex/search?q={ca}", timeout=15)
         pairs = r.json().get('pairs') or []
         for pair in pairs:
-            if pair['baseToken']['address'] == ca:
+            if pair.get('baseToken', {}).get('address') == ca or pair.get('quoteToken', {}).get('address') == ca:
                 info = pair.get('info') or {}
                 creator = await get_creator_wallet(ca)
-                return {"name": pair['baseToken']['name'], "ticker": pair['baseToken']['symbol'], "ca": ca, "logo": info.get('imageUrl', ''), "creator": creator}
+                return {
+                    "name": pair['baseToken']['name'], 
+                    "ticker": pair['baseToken']['symbol'], 
+                    "ca": ca, 
+                    "logo": info.get('imageUrl', ''), 
+                    "creator": creator
+                }
     except Exception as e:
         log.warning(f"Dex search error: {e}")
 
-    # Try 3: Jupiter
+    # Try 3: Jupiter (for Wrapped SOL / Established tokens)
     try:
         r = await _http.get(f"https://tokens.jup.ag/token/{ca}", timeout=10)
         data = r.json()
@@ -136,6 +144,7 @@ async def get_token_info(ca: str) -> Optional[dict]:
             return {"name": data.get('name', 'Unknown'), "ticker": data.get('symbol', 'Unknown'), "ca": ca, "logo": data.get('logoURI', ''), "creator": creator}
     except Exception as e:
         log.warning(f"Jupiter error: {e}")
+        
     return None
 
 async def get_logo_hash(logo_url: str) -> Optional[str]:
@@ -211,7 +220,6 @@ async def on_paste(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ca = update.message.text.strip()
     chat_id = update.effective_chat.id
     
-    # Simple CA validation (32-44 chars, alphanumeric)
     if not re.match(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$", ca):
         return
         
@@ -248,21 +256,17 @@ async def check_new_tokens(context: ContextTypes.DEFAULT_TYPE):
             new_ca = pair['baseToken']['address']
             if new_ca == original['ca'] or new_ca in _already_alerted: continue
             
-            # Note: We only check name/ticker/logo here to save API calls on creator
-            # We only check creator if name/ticker is a match, or if we want to be thorough:
             info = pair.get('info') or {}
             new_name = pair['baseToken']['name']
             new_ticker = pair['baseToken']['symbol']
             new_logo = info.get('imageUrl', '')
             
-            # Cheap check first
             name_score = difflib.SequenceMatcher(None, original['name'].lower(), new_name.lower()).ratio()
             ticker_score = difflib.SequenceMatcher(None, original['ticker'].lower(), new_ticker.lower()).ratio()
             
             if name_score < 0.8 and ticker_score < 0.9:
-                continue # Skip creator API call if name and ticker are totally different
+                continue 
                 
-            # Expensive check
             new_creator = await get_creator_wallet(new_ca)
             is_fake, percent, reasons = await is_copycat(original, new_name, new_ticker, new_logo, new_creator)
             
@@ -301,7 +305,6 @@ def main():
     app.add_handler(CommandHandler("remove", remove_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_paste))
     
-    # If on Render with Webhook:
     if WEBHOOK_URL:
         log.info("Starting Webhook...")
         app.run_webhook(
