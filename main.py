@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from io import BytesIO
 from typing import Any, Optional
 
@@ -37,6 +38,9 @@ log = logging.getLogger("copycat")
 
 _http: Optional[httpx.AsyncClient] = None
 _already_alerted: set[str] = set()
+
+_dex_lock = asyncio.Lock()
+_last_dex_request = 0.0
 
 # ------------------------------ HELPERS --------------------------------------
 def esc(text: Any) -> str:
@@ -89,6 +93,37 @@ def db_remove_watch(chat_id: int, ca: str):
         db.execute("DELETE FROM watched WHERE chat_id=? AND ca=?", (chat_id, ca))
 
 # ------------------------------ API LOGIC ------------------------------------
+async def dex_request(url: str, retries: int = 3) -> dict:
+    """Sends a request to DexScreener with rate limiting and retries."""
+    global _last_dex_request
+    async with _dex_lock:
+        for attempt in range(retries):
+            # Rate limit: wait at least 1.5 seconds between requests
+            wait_time = 1.5 - (time.time() - _last_dex_request)
+            if wait_time > 0:
+                await asyncio.sleep(wait_time)
+            
+            try:
+                res = await _http.get(url, timeout=15)
+                _last_dex_request = time.time()
+                
+                if res.status_code == 429:
+                    log.warning(f"DexScreener 429 Rate Limit. Waiting 3s... (Attempt {attempt+1}/{retries})")
+                    await asyncio.sleep(3.0)
+                    continue
+                
+                res.raise_for_status()
+                return res.json()
+                
+            except Exception as e:
+                _last_dex_request = time.time()
+                log.warning(f"Dex request error (Attempt {attempt+1}/{retries}): {e}")
+                if attempt < retries - 1:
+                    await asyncio.sleep(2.0)
+                else:
+                    raise e
+    return {}
+
 async def get_creator_wallet(ca: str) -> str:
     if not HELIUS_API: return "Unknown"
     try:
@@ -107,8 +142,8 @@ async def get_creator_wallet(ca: str) -> str:
 async def get_token_info(ca: str) -> Optional[dict]:
     # Try 1: DexScreener tokens endpoint
     try:
-        r = await _http.get(f"https://api.dexscreener.com/latest/dex/tokens/{ca}", timeout=15)
-        pairs = r.json().get('pairs') or []
+        data = await dex_request(f"https://api.dexscreener.com/latest/dex/tokens/{ca}")
+        pairs = data.get('pairs') or []
         if pairs:
             pair = pairs[0]
             info = pair.get('info') or {}
@@ -119,8 +154,8 @@ async def get_token_info(ca: str) -> Optional[dict]:
 
     # Try 2: DexScreener search endpoint (Better for new pump.fun tokens)
     try:
-        r = await _http.get(f"https://api.dexscreener.com/latest/dex/search?q={ca}", timeout=15)
-        pairs = r.json().get('pairs') or []
+        data = await dex_request(f"https://api.dexscreener.com/latest/dex/search?q={ca}")
+        pairs = data.get('pairs') or []
         for pair in pairs:
             if pair.get('baseToken', {}).get('address') == ca or pair.get('quoteToken', {}).get('address') == ca:
                 info = pair.get('info') or {}
@@ -243,8 +278,8 @@ async def on_paste(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ------------------------------ MONITOR --------------------------------------
 async def check_new_tokens(context: ContextTypes.DEFAULT_TYPE):
     try:
-        res = await _http.get("https://api.dexscreener.com/latest/dex/search?q=pump", timeout=10)
-        new_pairs = res.json().get('pairs', [])[:20]
+        data = await dex_request("https://api.dexscreener.com/latest/dex/search?q=pump")
+        new_pairs = data.get('pairs', [])[:20]
     except Exception:
         return
         
