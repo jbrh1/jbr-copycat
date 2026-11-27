@@ -1,10 +1,11 @@
 """
-JBR COPYCAT DETECTOR - FIXED FOR RENDER
+JBR COPYCAT DETECTOR - WebSocket Edition (FIXED for Render 429)
 """
 import asyncio
 import base64
 import difflib
 import html
+import json
 import logging
 import os
 import re
@@ -15,8 +16,9 @@ from typing import Any, Optional
 
 import httpx
 import imagehash
+import websockets
 from PIL import Image
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Update
 from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -39,8 +41,16 @@ log = logging.getLogger("copycat")
 _http: Optional[httpx.AsyncClient] = None
 _already_alerted: set[str] = set()
 
+# Cache for token info to avoid repeated DexScreener calls
+_token_cache: dict[str, tuple[float, dict]] = {}
+CACHE_TTL = 600  # 10 minutes
+
+# DexScreener rate limit lock
 _dex_lock = asyncio.Lock()
 _last_dex_request = 0.0
+
+# WebSocket connection flag
+_ws_running = True
 
 # ------------------------------ HELPERS --------------------------------------
 def esc(text: Any) -> str:
@@ -98,7 +108,6 @@ async def dex_request(url: str, retries: int = 3) -> dict:
     global _last_dex_request
     async with _dex_lock:
         for attempt in range(retries):
-            # Rate limit: wait at least 1.5 seconds between requests
             wait_time = 1.5 - (time.time() - _last_dex_request)
             if wait_time > 0:
                 await asyncio.sleep(wait_time)
@@ -108,8 +117,10 @@ async def dex_request(url: str, retries: int = 3) -> dict:
                 _last_dex_request = time.time()
                 
                 if res.status_code == 429:
-                    log.warning(f"DexScreener 429 Rate Limit. Waiting 3s... (Attempt {attempt+1}/{retries})")
-                    await asyncio.sleep(3.0)
+                    retry_after = res.headers.get("Retry-After")
+                    wait = float(retry_after) if retry_after else 3.0
+                    log.warning(f"DexScreener 429. Waiting {wait:.1f}s... (Attempt {attempt+1}/{retries})")
+                    await asyncio.sleep(wait)
                     continue
                 
                 res.raise_for_status()
@@ -119,7 +130,7 @@ async def dex_request(url: str, retries: int = 3) -> dict:
                 _last_dex_request = time.time()
                 log.warning(f"Dex request error (Attempt {attempt+1}/{retries}): {e}")
                 if attempt < retries - 1:
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(2.0 * (attempt + 1))
                 else:
                     raise e
     return {}
@@ -140,6 +151,14 @@ async def get_creator_wallet(ca: str) -> str:
     return "Unknown"
 
 async def get_token_info(ca: str) -> Optional[dict]:
+    """Fetches token info with caching."""
+    now = time.time()
+    if ca in _token_cache:
+        cached_time, cached_info = _token_cache[ca]
+        if now - cached_time < CACHE_TTL:
+            log.info(f"Cache hit for {ca}")
+            return cached_info
+
     # Try 1: DexScreener tokens endpoint
     try:
         data = await dex_request(f"https://api.dexscreener.com/latest/dex/tokens/{ca}")
@@ -148,11 +167,13 @@ async def get_token_info(ca: str) -> Optional[dict]:
             pair = pairs[0]
             info = pair.get('info') or {}
             creator = await get_creator_wallet(ca)
-            return {"name": pair['baseToken']['name'], "ticker": pair['baseToken']['symbol'], "ca": ca, "logo": info.get('imageUrl', ''), "creator": creator}
+            result = {"name": pair['baseToken']['name'], "ticker": pair['baseToken']['symbol'], "ca": ca, "logo": info.get('imageUrl', ''), "creator": creator}
+            _token_cache[ca] = (now, result)
+            return result
     except Exception as e:
         log.warning(f"Dex tokens error: {e}")
 
-    # Try 2: DexScreener search endpoint (Better for new pump.fun tokens)
+    # Try 2: DexScreener search endpoint
     try:
         data = await dex_request(f"https://api.dexscreener.com/latest/dex/search?q={ca}")
         pairs = data.get('pairs') or []
@@ -160,23 +181,27 @@ async def get_token_info(ca: str) -> Optional[dict]:
             if pair.get('baseToken', {}).get('address') == ca or pair.get('quoteToken', {}).get('address') == ca:
                 info = pair.get('info') or {}
                 creator = await get_creator_wallet(ca)
-                return {
+                result = {
                     "name": pair['baseToken']['name'], 
                     "ticker": pair['baseToken']['symbol'], 
                     "ca": ca, 
                     "logo": info.get('imageUrl', ''), 
                     "creator": creator
                 }
+                _token_cache[ca] = (now, result)
+                return result
     except Exception as e:
         log.warning(f"Dex search error: {e}")
 
-    # Try 3: Jupiter (for Wrapped SOL / Established tokens)
+    # Try 3: Jupiter
     try:
         r = await _http.get(f"https://tokens.jup.ag/token/{ca}", timeout=10)
         data = r.json()
         if data.get('symbol'):
             creator = await get_creator_wallet(ca)
-            return {"name": data.get('name', 'Unknown'), "ticker": data.get('symbol', 'Unknown'), "ca": ca, "logo": data.get('logoURI', ''), "creator": creator}
+            result = {"name": data.get('name', 'Unknown'), "ticker": data.get('symbol', 'Unknown'), "ca": ca, "logo": data.get('logoURI', ''), "creator": creator}
+            _token_cache[ca] = (now, result)
+            return result
     except Exception as e:
         log.warning(f"Jupiter error: {e}")
         
@@ -217,6 +242,83 @@ async def is_copycat(original: dict, new_name: str, new_ticker: str, new_logo: s
         score = 100
         
     return (True, score, reasons) if reasons else (False, 0, [])
+
+# ------------------------------ WEBSOCKET LISTENER ---------------------------
+async def pump_websocket_listener(application: Application):
+    """Listens to PumpPortal for new token launches in real-time."""
+    global _ws_running
+    ws_url = "wss://pumpportal.fun/api/data"
+    
+    while _ws_running:
+        try:
+            log.info("Connecting to PumpPortal WebSocket...")
+            async with websockets.connect(ws_url) as ws:
+                # Subscribe to new token creations
+                await ws.send(json.dumps({"method": "subscribeNewToken"}))
+                log.info("Subscribed to new token events.")
+                
+                while _ws_running:
+                    try:
+                        message = await asyncio.wait_for(ws.recv(), timeout=30.0)
+                        data = json.loads(message)
+                        
+                        # Only process token creation events
+                        if data.get("txType") == "create" or data.get("type") == "new_token":
+                            await process_new_token(application, data)
+                            
+                    except asyncio.TimeoutError:
+                        # Keep-alive ping
+                        continue
+                    except websockets.ConnectionClosed:
+                        log.warning("WebSocket connection closed. Reconnecting...")
+                        break
+                        
+        except Exception as e:
+            log.error(f"WebSocket error: {e}. Reconnecting in 10s...")
+            await asyncio.sleep(10)
+
+async def process_new_token(application: Application, data: dict):
+    """Processes a new token from the WebSocket stream."""
+    try:
+        mint = data.get("mint") or data.get("tokenAddress")
+        if not mint: return
+        
+        new_name = data.get("name") or "Unknown"
+        new_ticker = data.get("symbol") or "?"
+        new_creator = data.get("traderPublicKey") or data.get("creator") or "Unknown"
+        
+        # Logo is not always in the WS event. We can skip it for WS alerts.
+        new_logo = data.get("image") or ""
+        
+        watches = db_all_watches()
+        for chat_id, original in watches:
+            if mint == original['ca'] or mint in _already_alerted:
+                continue
+            
+            # Quick name/ticker check
+            name_score = difflib.SequenceMatcher(None, original['name'].lower(), new_name.lower()).ratio()
+            ticker_score = difflib.SequenceMatcher(None, original['ticker'].lower(), new_ticker.lower()).ratio()
+            
+            if name_score < 0.8 and ticker_score < 0.9:
+                continue
+            
+            # Deep check
+            is_fake, percent, reasons = await is_copycat(original, new_name, new_ticker, new_logo, new_creator)
+            
+            if is_fake:
+                _already_alerted.add(mint)
+                reason_text = "\n".join([f"• {x}" for x in reasons])
+                await safe_send(
+                    application.bot, chat_id,
+                    f"🚨 <b>COPYCAT ALERT! {percent}%</b>\n\n"
+                    f"YOURS: {esc(original['name'])} (${esc(original['ticker'])})\n"
+                    f"<code>{esc(original['ca'])}</code>\n\n"
+                    f"NEW FAKE: {esc(new_name)} (${esc(new_ticker)})\n"
+                    f"<code>{esc(mint)}</code>\n\n"
+                    f"Reasons:\n{reason_text}"
+                )
+    except Exception as e:
+        log.error(f"Error processing new token: {e}")
 
 # ------------------------------ COMMANDS -------------------------------------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -275,57 +377,20 @@ async def on_paste(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Now watching for Name + Logo + Creator copycats!"
     )
 
-# ------------------------------ MONITOR --------------------------------------
-async def check_new_tokens(context: ContextTypes.DEFAULT_TYPE):
-    try:
-        data = await dex_request("https://api.dexscreener.com/latest/dex/search?q=pump")
-        new_pairs = data.get('pairs', [])[:20]
-    except Exception:
-        return
-        
-    if not new_pairs: return
-
-    watches = db_all_watches()
-    for chat_id, original in watches:
-        for pair in new_pairs:
-            new_ca = pair['baseToken']['address']
-            if new_ca == original['ca'] or new_ca in _already_alerted: continue
-            
-            info = pair.get('info') or {}
-            new_name = pair['baseToken']['name']
-            new_ticker = pair['baseToken']['symbol']
-            new_logo = info.get('imageUrl', '')
-            
-            name_score = difflib.SequenceMatcher(None, original['name'].lower(), new_name.lower()).ratio()
-            ticker_score = difflib.SequenceMatcher(None, original['ticker'].lower(), new_ticker.lower()).ratio()
-            
-            if name_score < 0.8 and ticker_score < 0.9:
-                continue 
-                
-            new_creator = await get_creator_wallet(new_ca)
-            is_fake, percent, reasons = await is_copycat(original, new_name, new_ticker, new_logo, new_creator)
-            
-            if is_fake:
-                _already_alerted.add(new_ca)
-                reason_text = "\n".join([f"• {x}" for x in reasons])
-                await safe_send(
-                    context.bot, chat_id,
-                    f"🚨 <b>COPYCAT ALERT! {percent}%</b>\n\n"
-                    f"YOURS: {esc(original['name'])} (${esc(original['ticker'])})\n"
-                    f"<code>{esc(original['ca'])}</code>\n\n"
-                    f"NEW FAKE: {esc(new_name)} (${esc(new_ticker)})\n"
-                    f"<code>{esc(new_ca)}</code>\n\n"
-                    f"Reasons:\n{reason_text}"
-                )
-
 # ------------------------------ MAIN -----------------------------------------
 async def post_init(app: Application):
     global _http
     _http = httpx.AsyncClient(headers=HEADERS, timeout=20.0)
     db_init()
-    app.job_queue.run_repeating(check_new_tokens, interval=15, first=10)
+    # Start the WebSocket listener as a background task
+    app.bot_data["ws_task"] = asyncio.create_task(pump_websocket_listener(app))
 
 async def post_shutdown(app: Application):
+    global _ws_running, _http
+    _ws_running = False
+    task = app.bot_data.get("ws_task")
+    if task:
+        task.cancel()
     if _http:
         await _http.aclose()
 
